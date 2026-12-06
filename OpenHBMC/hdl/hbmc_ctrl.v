@@ -38,6 +38,9 @@ module hbmc_ctrl #
     parameter   integer C_ISERDES_CLOCKING_MODE    = 0,
     parameter           C_IODELAY_GROUP_ID         = "HBMC",
     parameter   real    C_IODELAY_REFCLK_MHZ       = 200.0,
+    parameter   integer mem_bits                   = 24,
+    parameter   integer row_bits                   = 16,
+    parameter   integer col_bits                   = 8,
     
     parameter           C_RWDS_USE_IDELAY = 0,
     parameter           C_DQ7_USE_IDELAY  = 0,
@@ -58,6 +61,7 @@ module hbmc_ctrl #
     parameter   [4:0]   C_DQ2_IDELAY_TAPS_VALUE  = 0,
     parameter   [4:0]   C_DQ1_IDELAY_TAPS_VALUE  = 0,
     parameter   [4:0]   C_DQ0_IDELAY_TAPS_VALUE  = 0
+
 )
 (
     input   wire            rst,
@@ -261,12 +265,12 @@ module hbmc_ctrl #
     
     /* Mapping 32-bit address to 48-bit HyperRam CA (Command-Address) */
     function [47:0] CA_ADDR;
-        input [31:0] addr;
+        input [mem_bits-1:0] addr;
         begin
             CA_ADDR =   {
-                            {3{1'b0}},  addr[31:19],    // CA0
-                                        addr[18:3],     // CA1
-                            {13{1'b0}}, addr[2:0]       // CA2
+                            {3{1'b0}},  addr[mem_bits-1:row_bits],    // CA0
+                                        addr[row_bits-1:col_bits],    // CA1
+                            {13{1'b0}}, addr[col_bits-1:0]            // CA2
                         };
         end
     endfunction
@@ -277,39 +281,45 @@ module hbmc_ctrl #
     reg     [15:0]  cr1_reg;
     
     
-                        reg             reset_n;
-                        reg             cs_n;
-                        reg             rwr_tc_run;
-                        reg             ck_ena;
-                        reg     [1:0]   rwds_sdr_i;
-                        reg             rwds_t;
-                        reg     [15:0]  dq_sdr_i;
+    // Chip select
+    reg             reset_n;
+    reg             cs_n;        
+    reg             rwr_tc_run;
+    reg             ck_ena;
+
+    // read-write data strobe
+    reg     [1:0]   rwds_sdr_i;   // sdr_i = single data rate input, gives inputs for two half cycles for ddr
+    reg             rwds_t;       // _t = tri-state control, 
+
+
+    reg     [15:0]  dq_sdr_i;
     (* KEEP = "TRUE" *) reg     [7:0]   dq_t;
-                        reg             dru_iserdes_rst;
-                        reg     [7:0]   latency_tc;
-                        reg     [2:0]   rwr_tc;
-                        reg     [15:0]  power_up_tc;
-                        reg     [15:0]  hram_id_reg;
-                        reg             fifo_rd;
-                        reg             mem_access;
-                        reg             word_last;
-                        reg     [47:0]  ca;
-                        reg     [15:0]  burst_cnt;
-                        reg     [15:0]  burst_size;
-                        reg     [15:0]  word_count;
-                        reg     [15:0]  word_count_prev;
-                        reg     [31:0]  mem_addr;
-                        reg             wr_not_rd;
-                        reg             wrap_not_incr;
+
+    reg             dru_iserdes_rst;
+    reg     [7:0]   latency_tc;
+    reg     [2:0]   rwr_tc;
+    reg     [15:0]  power_up_tc;
+    reg     [15:0]  hram_id_reg;
+    reg             fifo_rd;
+    reg             mem_access;
+    reg             word_last;
+    reg     [47:0]  ca;           // Command address, start of transactions to indicate transaction type and characteristics
+    reg     [15:0]  burst_cnt;
+    reg     [15:0]  burst_size;
+    reg     [15:0]  word_count;
+    reg     [15:0]  word_count_prev;
+    reg     [31:0]  mem_addr;
+    reg             wr_not_rd;
+    reg             wrap_not_incr;
     
-    
-    wire    [5:0]   rwds_iserdes;
+    // Oversampling, 6 samples per clock cycle
+    wire    [5:0]   rwds_iserdes;  // in deserializer clock domain
     wire    [47:0]  data_iserdes;
     
-    wire    [5:0]   rwds_resync;
+    wire    [5:0]   rwds_resync;  // carry same data but in controller clock domain
     wire    [47:0]  data_resync;
     
-    wire            hb_recov_data_vld;
+    wire            hb_recov_data_vld; // DRU output, recovered data
     wire    [15:0]  hb_recov_data;
     
     genvar i;
@@ -342,7 +352,8 @@ module hbmc_ctrl #
     wire    iserdes_clk_iobuf;
     wire    iserdes_clkdiv;
     
-    
+
+    // Clock buffers for deserializer(how many samples per cycle -> clock divide)
     generate
         case (C_ISERDES_CLOCKING_MODE)
             MODE_BUFIO_BUFR: begin
@@ -382,9 +393,8 @@ module hbmc_ctrl #
     
 /*----------------------------------------------------------------------------------------------------------------------------*/
     
+    // RWDS I/O block : contains ODDR buffer and deserializer
     wire    rwds_imm;
-    
-    
     hbmc_iobuf #
     (
         .DRIVE_STRENGTH         ( C_HBMC_FPGA_DRIVE_STRENGTH  ),
@@ -433,6 +443,7 @@ module hbmc_ctrl #
                                                             C_DQ0_IDELAY_TAPS_VALUE
                                                         };
     
+    // I/O blocks for each bit of DQ
     generate
         for (i = 0; i < 8; i = i + 1) begin : dq
             hbmc_iobuf #
@@ -466,6 +477,7 @@ module hbmc_ctrl #
     /* Elastic buffer is required only for "BUFIO+BUFR"
      * clocking mode to make a proper data transfer from 
      * BUFR clock domain "iserdes_clkdiv" to "clk_hbmc_0"
+     CDC FIFO
      */
     generate
         if (C_ISERDES_CLOCKING_MODE == MODE_BUFIO_BUFR) begin
@@ -504,6 +516,7 @@ module hbmc_ctrl #
     
 /*----------------------------------------------------------------------------------------------------------------------------*/
     
+    // Write FSM
     localparam  [2:0]   ST_WR_0            = 3'd0,
                         ST_WR_1            = 3'd1,
                         ST_WR_2            = 3'd2,
@@ -517,15 +530,17 @@ module hbmc_ctrl #
     reg         [2:0]   wr_state;
     wire                wr_done  = (wr_state == ST_WR_DONE);
     
-    
+    // Task ~= verilog function
     task wr_xfer;
-        input wire [47:0] cmd;
-        input wire [15:0] wr_size;
-        input wire [15:0] reg_data;
+        input [47:0] cmd;     // ~arguments
+        input [15:0] wr_size;
+        input [15:0] reg_data;
     begin
         case (wr_state)
             
+            // Transaction start
             ST_WR_0: begin
+                // Wait until read-write time since last transcation exceeds minimum recovery time
                 if (rwr_tc >= MIN_RWR) begin
                     cs_n       <= 1'b0;
                     rwr_tc_run <= 1'b0;
@@ -539,6 +554,7 @@ module hbmc_ctrl #
                 end
             end
             
+            // Send the rest of the CA
             ST_WR_1: begin
                 dq_sdr_i <= cmd[31:16];
                 wr_state <= ST_WR_2;
@@ -549,20 +565,24 @@ module hbmc_ctrl #
                 wr_state <= ST_WR_3;
             end
             
+
             ST_WR_3: begin
+                // Config register write vs memory write
                 if (cmd & CA_REG_SPACE) begin
                     dq_sdr_i <= reg_data;
                     wr_state <= ST_WR_6;
                 end else begin
+                    // Set latency 
                     latency_tc <= (rwds_imm)? DUAL_LATENCY - 3 : SINGLE_LATENCY - 3;
                     wr_state <= ST_WR_4;
                 end
             end
             
             ST_WR_4: begin
+                // Count down write latency 
                 if (latency_tc == 8'h00) begin
-                    fifo_rd  <= 1'b1;
-                    rwds_t   <= RWDS_DIR_OUTPUT;
+                    fifo_rd  <= 1'b1;            // Read write fifo
+                    rwds_t   <= RWDS_DIR_OUTPUT; // Set RWDS to output
                     wr_state <= ST_WR_5;
                 end else begin
                     latency_tc <= latency_tc - 1'b1;
@@ -570,10 +590,11 @@ module hbmc_ctrl #
             end
             
             ST_WR_5: begin
+                // Assign output data on FIFO read
                 dq_sdr_i   <= dfifo_data;
                 rwds_sdr_i <= dfifo_strb;
                 if (burst_cnt == wr_size) begin
-                    fifo_rd  <= 1'b0;
+                    fifo_rd  <= 1'b0;    // See if burst hit end
                     wr_state <= ST_WR_6;
                 end else begin
                     burst_cnt <= burst_cnt + 1'b1;
@@ -581,6 +602,7 @@ module hbmc_ctrl #
             end
             
             ST_WR_6: begin
+                // Write done
                 ck_ena   <= 1'b0;
                 dq_t     <= DQ_DIR_INPUT;
                 rwds_t   <= RWDS_DIR_INPUT;
@@ -598,6 +620,7 @@ module hbmc_ctrl #
 
 /*----------------------------------------------------------------------------------------------------------------------------*/
 
+    // Read FSM
     localparam  [3:0]   ST_RD_0            = 4'd0,
                         ST_RD_1            = 4'd1,
                         ST_RD_2            = 4'd2,
@@ -615,8 +638,8 @@ module hbmc_ctrl #
     
     
     task rd_xfer;
-        input  wire [47:0] cmd;
-        input  wire [15:0] rd_size;
+        input [47:0] cmd;
+        input [15:0] rd_size;
         output reg  [15:0] reg_data;   // register access output value
     begin
     
@@ -682,6 +705,7 @@ module hbmc_ctrl #
             end
             
             ST_RD_8: begin
+                // Only move to next state once done reading
                 if (~hb_recov_data_vld) begin
                     dru_iserdes_rst <= 1'b1;
                     rd_state <= ST_RD_DONE;
@@ -697,9 +721,10 @@ module hbmc_ctrl #
     
 /*----------------------------------------------------------------------------------------------------------------------------*/
 
+    // Write to register memory space
     task wr_reg;
-        input wire [47:0] cmd;
-        input wire [15:0] reg_data;
+        input [47:0] cmd;
+        input [15:0] reg_data;
     begin
         wr_xfer(cmd, 16'd2, reg_data);
     end
@@ -707,8 +732,9 @@ module hbmc_ctrl #
 
 /*----------------------------------------------------------------------------------------------------------------------------*/
 
+    // Read from register memory space
     task rd_reg;
-        input  wire [47:0] cmd;
+        input [47:0] cmd;
         output reg  [15:0] reg_data;
     begin
         mem_access <= 1'b0;
@@ -718,9 +744,10 @@ module hbmc_ctrl #
 
 /*----------------------------------------------------------------------------------------------------------------------------*/
 
+    // Write to memory, 0 for register b/c write FIFO is used, no register
     task wr_burst;
-        input wire [47:0] cmd;
-        input wire [15:0] wr_size;
+        input [47:0] cmd;
+        input [15:0] wr_size;
     begin
         wr_xfer(cmd, wr_size, 16'h0000);
     end
@@ -728,9 +755,10 @@ module hbmc_ctrl #
 
 /*----------------------------------------------------------------------------------------------------------------------------*/
 
+    // Read from memory, dummy reg b/c populate downstream FIFO
     task rd_burst;
-        input wire [47:0] cmd;
-        input wire [15:0] rd_size;
+        input [47:0] cmd;
+        input [15:0] rd_size;
         
         reg [15:0]  dummy_reg;
     begin
@@ -826,13 +854,13 @@ module hbmc_ctrl #
                     end
                 end
                 
-                
+                // Setup configuration register 0
                 ST_SETUP_CR0: begin
                     wr_reg(CA_WR | CA_REG_SPACE | CA_BURST_LINEAR | CR0_REG_ADDR, cr0_reg);
                     state <= (wr_done)? ST_SETUP_CR1 : state;
                 end
                 
-                
+                // Setup configuration register 1
                 ST_SETUP_CR1: begin
                     wr_reg(CA_WR | CA_REG_SPACE | CA_BURST_LINEAR | CR1_REG_ADDR, cr1_reg);
                     state <= (wr_done)? ST_IDLE : state;
