@@ -264,13 +264,18 @@ module hbmc_ctrl #
 /*----------------------------------------------------------------------------------------------------------------------------*/
     
     /* Mapping 32-bit address to 48-bit HyperRam CA (Command-Address) */
+    /* HyperBus CA format: CA[44:16] = word address [31:3], CA[15:3] reserved (0),
+     * CA[2:0] = word address [2:0]. The fields must total 48 bits; a narrower
+     * concatenation shifts the address into the reserved bits and aliases lines. */
     function [47:0] CA_ADDR;
         input [mem_bits-1:0] addr;
+        reg   [31:0]         addr32;
         begin
+            addr32  = addr;     // zero-extend to the 32-bit word address
             CA_ADDR =   {
-                            {3{1'b0}},  addr[mem_bits-1:row_bits],    // CA0
-                                        addr[row_bits-1:col_bits],    // CA1
-                            {13{1'b0}}, addr[col_bits-1:0]            // CA2
+                            {3{1'b0}},  addr32[31:19],      // CA0
+                                        addr32[18:3],       // CA1
+                            {13{1'b0}}, addr32[2:0]         // CA2
                         };
         end
     endfunction
