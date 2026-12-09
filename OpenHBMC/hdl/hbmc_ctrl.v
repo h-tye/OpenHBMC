@@ -760,7 +760,7 @@ module hbmc_ctrl #
 
 /*----------------------------------------------------------------------------------------------------------------------------*/
 
-    // Read from memory, dummy reg b/c populate downstream FIFO
+    // Read from memory, dummy register b/c populate downstream FIFO
     task rd_burst;
         input [47:0] cmd;
         input [15:0] rd_size;
